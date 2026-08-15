@@ -1,3 +1,6 @@
+> [!NOTE]
+> 本插件没有发布至插件市场，仅为自用
+
 # Shared Context · 共享上下文
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
