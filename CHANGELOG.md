@@ -1,5 +1,14 @@
 # 更新日志
 
+## 0.2.3-unstable
+
+- 修复跨机器人隔离的两处越界（行为修正：现有配置的可见范围可能收窄，升级前请确认）
+  - `out_of_group_mode=bot` 不再跨机器人：即使开启 `cross_bot_share`，`bot` 模式也只与本机器人的组外会话共享。此前会串到其他机器人的组外会话，与本模式「同机器人」的定义不符
+  - `out_of_group_mode=global` 不再绕过 `cross_bot_share`：未开启该开关时，跨机器人共享在代码层面被禁止，`global` 退化为 `bot`。此前 `global` 可绕过开关，与「关闭时不同机器人之间永不共享」的承诺冲突
+  - 现在 `cross_bot_share` 是跨机器人的**唯一入口**：显式分组的会话，或 `global` 模式下的组外会话
+  - 初始化时若 `out_of_group_mode=global` 但 `cross_bot_share` 关闭，会输出一条警告说明已退化为 `bot`
+- 文档同步：README 与配置 Schema 明确 `bot` 仅限本机器人、`global` 需配合 `cross_bot_share`
+
 ## 未发布
 
 - 新增**缓存优化**（激进模式，默认关闭，`enable_cache_optimization`）：修复开启共享后服务端前缀缓存命中率大幅下降的问题

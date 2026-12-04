@@ -83,6 +83,16 @@ class SharedContextPlugin(Star):
             len(groups),
             len(self._pools),
         )
+        if (
+            self._cfg("enable_custom_groups", False)
+            and self._cfg("out_of_group_mode", "isolate") == "global"
+            and not self._cross_bot()
+        ):
+            logger.warning(
+                "shared_context: out_of_group_mode=global is set but "
+                "cross_bot_share is disabled; out-of-group sessions stay "
+                "limited to their own bot."
+            )
 
     def _cfg(self, key: str, default):
         """Look up a config value: flat top-level keys first, then any
@@ -211,7 +221,9 @@ class SharedContextPlugin(Star):
             - "bot-out": the session is outside every group and `bot` fallback
               is set; it may see unlisted same-bot sessions only.
             - "global": the session is outside every group and `global`
-              fallback is set; it may see unlisted sessions of every bot.
+              fallback is set; it may see unlisted sessions of every bot, but
+              only while `cross_bot_share` is enabled (that flag is the single
+              gate for every cross-bot path).
             - An empty set: the session is outside every group and isolated.
             - Otherwise: the rule set allowed by the session's groups.
         """
@@ -499,6 +511,7 @@ class SharedContextPlugin(Star):
         try:
             self_id = event.get_self_id()
             current_umo = event.unified_msg_origin
+            cross = self._cross_bot()
             allowed = self._allowed(current_umo)
             if allowed == set():
                 return
@@ -509,7 +522,7 @@ class SharedContextPlugin(Star):
             logger.debug(
                 f"shared_context: session hit | {current_umo} | "
                 f"mode={'global' if global_share else 'bot-out' if bot_out else 'share_all' if allowed is None else 'rules(' + str(len(allowed)) + ')'} | "
-                f"cross_bot={self._cross_bot()}"
+                f"cross_bot={cross}"
             )
 
             optimized = bool(self._cfg("enable_cache_optimization", False))
@@ -531,7 +544,12 @@ class SharedContextPlugin(Star):
             items: list[tuple[str, int, int, str]] = []  # (sid, ts, seq, line)
             pool_max: dict[str, int] = {}
             for sid, pool in list(self._pools.items()):
-                if not global_share and not self._cross_bot() and sid != self_id:
+                # Cross-bot sharing is opt-in only: `out_of_group_mode=global`
+                # must never bypass `cross_bot_share`.
+                if sid != self_id and not cross:
+                    continue
+                # `bot` mode is same-bot only, even when cross-bot is enabled.
+                if bot_out and sid != self_id:
                     continue
                 if not pool:
                     continue

@@ -52,8 +52,8 @@ git clone https://github.com/Galaxy1108/astrbot_plugin_shared_context
 | --- | --- | --- |
 | **自定义共享组**（分组） | | |
 | `enable_custom_groups` | `false` | 启用自定义共享组。关闭时（默认）同一机器人下的所有会话共享全部上下文 |
-| `out_of_group_mode` | `isolate` | 组外会话的处理方式（组内只见组内，组外只见组外，互不可见）：`isolate` = 完全独立；`bot` = 与本机器人其他组外会话共享；`global` = 与所有机器人的组外会话共享（不推荐） |
-| `cross_bot_share` | `false` | 允许跨机器人共享，仅对 `share_groups` 中显式分组的会话生效 |
+| `out_of_group_mode` | `isolate` | 组外会话的处理方式（组内只见组内，组外只见组外，互不可见）：`isolate` = 完全独立；`bot` = 与本机器人其他组外会话共享；`global` = 与所有机器人的组外会话共享（需同时开启 `cross_bot_share`，未开启时退化为 `bot`，不推荐） |
+| `cross_bot_share` | `false` | **跨机器人的唯一开关**：关闭时不同机器人之间永不共享（`out_of_group_mode=global` 也不例外）。开启后仅对 `share_groups` 中显式分组的会话、以及 `out_of_group_mode=global` 的组外会话生效 |
 | `share_groups` | `{}` | 多共享组：键为组名，值为该组的 `unified_msg_origin` 数组 |
 | `max_messages` | `50` | 共享池保留的最大消息条数 |
 | `max_chars` | `3000` | 每轮 LLM 请求注入的字符数上限 |
@@ -118,8 +118,8 @@ git clone https://github.com/Galaxy1108/astrbot_plugin_shared_context
 - 会话可属于多个组（出现在任一组的数组里即算成员）；注入时取所属所有组的成员并集（排除自身）
 - 未命中任何组条目的会话按 `out_of_group_mode` 处理：
   - `isolate`（默认）：完全独立——不记录、不接收共享（闭组）
-  - `bot`：与本机器人的其他组外会话互相共享
-  - `global`（不推荐）：与所有机器人的组外会话互相共享
+  - `bot`：与本机器人的其他组外会话互相共享（**仅限本机器人**，即使开启了 `cross_bot_share`）
+  - `global`（不推荐）：与所有机器人的组外会话互相共享；**仍需开启 `cross_bot_share`**，否则退化为 `bot`
 - 留空 `{}` 或关闭开关 = 仍然共享该机器人的所有会话
 
 ### 跨机器人共享（可选）
@@ -135,8 +135,8 @@ git clone https://github.com/Galaxy1108/astrbot_plugin_shared_context
 }
 ```
 
-- 未开启 `cross_bot_share` 时，组内属于其他机器人的条目会被忽略（按 umo 第一段 `平台实例ID` 过滤）
-- 只有两个开关都开启且会话被显式分组时才会跨机器人共享——不开开关行为与旧版完全一致
+- `cross_bot_share` 是**跨机器人的唯一入口**：未开启时，组内属于其他机器人的条目会被忽略（按 umo 第一段 `平台实例ID` 过滤），`out_of_group_mode=global` 也不会跨界
+- 只有两个开关都开启且会话被显式分组（或 `global` 模式下）时才会跨机器人共享——不开开关行为与旧版完全一致
 
 ## 与 enhance_mode 等群聊插件共存
 
@@ -167,7 +167,7 @@ DeepSeek / OpenAI 等提供商的**前缀缓存**只命中请求前缀（系统�
 ## 常见问题
 
 **Q: 我的两个机器人会不会串台？**
-默认不会。消息池按 `self_id` 分桶，不开 `cross_bot_share` 时跨机器人共享在代码层面被禁止；只有同时开启 `enable_custom_groups` 和 `cross_bot_share` 并显式分组后才会互通。
+默认不会。消息池按 `self_id` 分桶，不开 `cross_bot_share` 时跨机器人共享在代码层面被禁止——`out_of_group_mode=global` 也无法绕过；只有同时开启 `enable_custom_groups` 和 `cross_bot_share` 后才会跨机器人互通（显式分组，或 `global` 模式的组外会话）。
 
 **Q: 群聊消息会被共享吗？**
 会。群消息（含未唤醒机器人的闲聊）与机器人回复都会入池并共享给其他会话。开启"隔离会话"的群内成员之间也互相感知。
