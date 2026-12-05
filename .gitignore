@@ -2,4 +2,6 @@ __pycache__/
 *.py[cod]
 .venv/
 dist/
+.ruff_cache/
+.pytest_cache/
 docs/bug-report-check_config_integrity.md

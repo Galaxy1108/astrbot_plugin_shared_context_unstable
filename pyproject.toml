@@ -1,0 +1,22 @@
+[project]
+name = "astrbot_plugin_shared_context"
+version = "0.2.3"
+description = "Share LLM context across sessions of an AstrBot instance"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "G"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["support"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
