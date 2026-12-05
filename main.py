@@ -19,7 +19,7 @@ import json
 import os
 import time
 from collections import defaultdict, deque
-from typing import Literal
+from typing import Any, Literal
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api import message_components as Comp
@@ -41,6 +41,15 @@ CONTEXT_FOOTER = "\n--- END CONTEXT ---\n</system_reminder>"
 
 KV_POOLS_KEY = "shared_context_pools"
 
+# Pool writes are coalesced. Each write rewrites the whole snapshot (tens of
+# KiB) and `put_kv_data` deep-copies it too, so batching a burst into a single
+# write is much cheaper than one write per incoming message. A hard crash can
+# lose at most this window of records; `terminate()` flushes on reload.
+PERSIST_DELAY_SECONDS = 3.0
+
+# Upper bound for the per-session memo tables below; cleared when exceeded.
+_CACHE_LIMIT = 4096
+
 
 class SharedContextPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
@@ -56,6 +65,16 @@ class SharedContextPlugin(Star):
         # are injected on the next request, so the volatile block stays small
         # and server-side prefix cache hit rates are preserved.
         self._last_seen: dict[tuple[str, str], dict[str, int]] = {}
+        # Sharing topology parsed from config, memoized per signature: without
+        # this, `share_groups` is re-parsed for every pool record on every
+        # request, and the cost grows with the size of the group config.
+        self._plan_sig: tuple | None = None
+        self._plan_groups: list[list[str]] = []
+        self._allowed_cache: dict[str, Any] = {}
+        self._in_group_cache: dict[str, bool] = {}
+        # Debounced persistence state.
+        self._persist_pending = False
+        self._persist_task: asyncio.Task | None = None
 
     async def initialize(self) -> None:
         """Load persisted pools so the shared context survives reloads."""
@@ -105,7 +124,34 @@ class SharedContextPlugin(Star):
                 return group[key]
         return default
 
+    def _share_signature(self) -> tuple:
+        """Cheap fingerprint of the config that controls sharing topology.
+
+        Used to invalidate the parsed plan and the per-session memos when the
+        config is edited in place. A plugin reload builds a fresh instance, so
+        this only guards against live edits.
+        """
+        raw = self._cfg("share_groups", "")
+        if not isinstance(raw, (str, int, float, bool, type(None))):
+            raw = repr(raw)
+        return (
+            bool(self._cfg("enable_custom_groups", False)),
+            bool(self._cfg("cross_bot_share", False)),
+            str(self._cfg("out_of_group_mode", "isolate")),
+            raw,
+        )
+
     def _group_members(self) -> list[list[str]]:
+        """Parsed share groups, memoized per `_share_signature()`."""
+        sig = self._share_signature()
+        if self._plan_sig != sig:
+            self._plan_sig = sig
+            self._plan_groups = self._parse_group_members()
+            self._allowed_cache.clear()
+            self._in_group_cache.clear()
+        return self._plan_groups
+
+    def _parse_group_members(self) -> list[list[str]]:
         """Parse share_groups into member lists.
 
         Supported formats:
@@ -198,12 +244,20 @@ class SharedContextPlugin(Star):
 
     def _in_any_group(self, umo: str) -> bool:
         """Check whether the session identified by umo is a group member."""
+        self._group_members()  # refresh the plan and the memos if config changed
+        cached = self._in_group_cache.get(umo)
+        if cached is not None:
+            return cached
         platform = umo.split(":", 1)[0]
-        return any(
+        result = any(
             self._entry_matches(m, umo, platform)
             for members in self._group_members()
             for m in members
         )
+        if len(self._in_group_cache) >= _CACHE_LIMIT:
+            self._in_group_cache.clear()
+        self._in_group_cache[umo] = result
+        return result
 
     def _allowed(
         self, umo: str
@@ -226,7 +280,24 @@ class SharedContextPlugin(Star):
               gate for every cross-bot path).
             - An empty set: the session is outside every group and isolated.
             - Otherwise: the rule set allowed by the session's groups.
+
+        The result is memoized per session: this runs for every recorded
+        message and every request, while the answer only depends on the
+        sharing config and the session umo.
         """
+        self._group_members()  # refresh the plan and the memos if config changed
+        if umo in self._allowed_cache:
+            return self._allowed_cache[umo]
+        rules = self._compute_allowed(umo)
+        if len(self._allowed_cache) >= _CACHE_LIMIT:
+            self._allowed_cache.clear()
+        self._allowed_cache[umo] = rules
+        return rules
+
+    def _compute_allowed(
+        self, umo: str
+    ) -> set[tuple[str, str]] | Literal["bot-out", "global"] | None:
+        """Uncached implementation of `_allowed`."""
         if not self._cfg("enable_custom_groups", False):
             return None
         groups = self._group_members()
@@ -260,6 +331,68 @@ class SharedContextPlugin(Star):
         data = {self_id: list(records) for self_id, records in self._pools.items()}
         await self.put_kv_data(KV_POOLS_KEY, data)
 
+    def _schedule_persist(self) -> None:
+        """Queue a coalesced pool write.
+
+        Every recorded message used to rewrite the whole snapshot (tens of KiB
+        plus a deepcopy inside `put_kv_data`) through SQLite. Debouncing keeps
+        the on-disk state fresh while collapsing a burst into one write.
+        """
+        self._persist_pending = True
+        task = self._persist_task
+        if task is not None and not task.done():
+            return
+        try:
+            self._persist_task = asyncio.get_running_loop().create_task(
+                self._flush_persist_later()
+            )
+        except RuntimeError:
+            # No running loop: leave the flag set so `terminate()` persists it.
+            pass
+
+    async def _flush_persist_later(self) -> None:
+        """Wait out the debounce window, then flush until nothing is pending."""
+        while True:
+            try:
+                await asyncio.sleep(PERSIST_DELAY_SECONDS)
+            except asyncio.CancelledError:
+                return
+            if not await self._flush_persist():
+                # Keep the pending flag set and let the next record or
+                # `terminate()` retry, instead of spinning on a dead backend.
+                return
+            if not self._persist_pending:
+                return
+
+    async def _flush_persist(self) -> bool:
+        """Write the pool snapshot if anything is pending.
+
+        Returns:
+            True when nothing is left to write (including the no-op case).
+        """
+        if not self._persist_pending:
+            return True
+        self._persist_pending = False
+        try:
+            await self._persist()
+            return True
+        except Exception as e:
+            self._persist_pending = True
+            logger.error(f"shared_context: failed to persist pools: {e}")
+            return False
+
+    async def terminate(self) -> None:
+        """Flush pending pool writes so a reload does not lose recent records."""
+        task = self._persist_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._persist_task = None
+        await self._flush_persist()
+
     async def _record(self, event: AstrMessageEvent, text: str) -> None:
         """Append a formatted record to the pool of the event's bot."""
         umo = event.unified_msg_origin
@@ -281,10 +414,7 @@ class SharedContextPlugin(Star):
             while len(pool) > max_msgs:
                 pool.popleft()
         logger.debug(f"shared_context: recorded | {self_id} | {umo} | {text}")
-        try:
-            await self._persist()
-        except Exception as e:
-            logger.error(f"shared_context: failed to persist pools: {e}")
+        self._schedule_persist()
 
     def _format_line(self, event: AstrMessageEvent, text: str, is_bot: bool) -> str:
         who = "bot" if is_bot else (event.get_sender_name() or event.get_sender_id())
