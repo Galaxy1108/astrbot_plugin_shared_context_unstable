@@ -56,12 +56,13 @@ git clone https://github.com/Galaxy1108/astrbot_plugin_shared_context
 | `cross_bot_share` | `false` | **跨机器人的唯一开关**：关闭时不同机器人之间永不共享（`out_of_group_mode=global` 也不例外）。开启后仅对 `share_groups` 中显式分组的会话、以及 `out_of_group_mode=global` 的组外会话生效 |
 | `share_groups` | `{}` | 多共享组：键为组名，值为该组的 `unified_msg_origin` 数组 |
 | `max_messages` | `50` | 共享池保留的最大消息条数 |
-| `max_chars` | `3000` | 每轮 LLM 请求注入的字符数上限 |
+| `max_chars` | `2000` | 每轮 LLM 请求注入的字符数上限，**含固定说明头尾**（约 360 字符），实际可用记录字符约少 400 |
 | `max_message_chars` | `200` | 单条消息记录时的截断长度 |
 | `time_window_minutes` | `0` | 只注入最近 N 分钟内的消息，0 表示不限 |
 | `include_bot_replies` | `true` | 是否记录并共享机器人回复 |
 | `skip_command` | `true` | 跳过以 `/` 开头的指令消息 |
 | `include_timestamps` | `true` | 注入的记录行是否带时间戳（关闭可压缩每轮注入量） |
+| `include_sender_id` | `false` | 记录行在昵称后附加发送者 ID（如 `小明#10001`），用于区分同名用户；默认关闭，不向其他会话暴露用户 ID |
 | **缓存优化**（分组，激进模式，默认关闭） | | |
 | `enable_cache_optimization` | `false` | 启用缓存优化，牺牲少量跨轮上下文连续性换取服务端提示词缓存命中率（详见下文「缓存优化」） |
 | `incremental_injection` | `true` | 增量注入：会话第一次请求注入全量，之后只注入新增记录 + 最近 `keep_recent` 条保底 |
@@ -159,7 +160,7 @@ DeepSeek / OpenAI 等提供商的**前缀缓存**只命中请求前缀（系统�
 `enable_cache_optimization`（默认关闭，行为与旧版本一致）开启后从三方面把每轮 miss 量压到最小：
 
 1. **增量注入**（`incremental_injection`，默认开）：会话的第一次请求注入全量；之后只注入"上次请求之后其他会话新增的记录 + 最近 `keep_recent` 条保底"。其他会话安静时，块从上千字符缩到几百字符。
-2. **自适应上限**（`cache_ratio`，默认 `1.5`）：块大小 = `min(max_chars, 可缓存上下文字符数 × cache_ratio)`，历史短则块自动缩小，命中率始终有下限（约 60% 起步）。
+2. **自适应上限**（`cache_ratio`，默认 `1.5`）：块大小 = `min(max_chars, 可缓存上下文字符数 × cache_ratio)`，历史短则块自动缩小，命中率始终有下限（约 60% 起步）。`max_chars` 是整个注入块的上限（含头尾），不会被超额突破。
 3. **格式压缩**（`include_timestamps` 可单独关闭）：记录行不带时间戳，进一步省 token。
 
 代价：较早的其他会话消息不会每轮重复注入（首次请求和新增时都会完整出现），跨多轮的"遥记"能力略有下降；`keep_recent` 调大即可更接近旧行为。

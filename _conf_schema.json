@@ -148,15 +148,22 @@
     "type": "bool",
     "default": true
   },
+  "include_sender_id": {
+    "description": "记录行附加发送者 ID",
+    "hint": "开启后在昵称后附加发送者 ID（如 小明#10001），用于区分昵称相同的不同用户。默认关闭：只记录昵称，不向其他会话暴露用户 ID。",
+    "type": "bool",
+    "default": false
+  },
   "max_messages": {
     "description": "共享池保留的最大消息条数",
     "type": "int",
     "default": 50
   },
   "max_chars": {
-    "description": "每轮 LLM 请求注入的字符数上限",
+    "description": "每轮 LLM 请求注入的字符数上限（含固定头尾）",
     "type": "int",
-    "default": 3000
+    "default": 2000,
+    "hint": "该上限覆盖整个注入块，包含固定的说明头尾（约 360 字符），因此实际可用的记录字符数约少 400。"
   },
   "max_message_chars": {
     "description": "单条消息记录时的截断长度",

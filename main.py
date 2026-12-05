@@ -16,9 +16,8 @@ Implements:
 import asyncio
 import datetime
 import json
-import os
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from typing import Any, Literal
 
 from astrbot.api import AstrBotConfig, logger
@@ -50,6 +49,20 @@ PERSIST_DELAY_SECONDS = 3.0
 # Upper bound for the per-session memo tables below; cleared when exceeded.
 _CACHE_LIMIT = 4096
 
+# Upper bound for per-session incremental-injection state (last seen seq and
+# the budget-deferred backlog). Oldest sessions are evicted first.
+_SESSION_STATE_LIMIT = 2048
+
+# Delimiters used by the injected block. A record must never contain them
+# verbatim, otherwise a user could close the block early and escape into the
+# surrounding prompt. Mapped to visually equivalent strings.
+_CONTEXT_DELIMITERS = {
+    "<system_reminder>": "< system_reminder>",
+    "</system_reminder>": "< /system_reminder>",
+    "--- BEGIN CONTEXT---": "---BEGIN CONTEXT---",
+    "--- END CONTEXT ---": "---END CONTEXT---",
+}
+
 
 class SharedContextPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
@@ -60,11 +73,12 @@ class SharedContextPlugin(Star):
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # self_id -> monotonically increasing sequence counter
         self._seq: dict[str, int] = defaultdict(int)
-        # (self_id, umo) -> {pool_self_id: last injected seq}, for incremental
-        # injection: only records newer than this (plus a small recent window)
-        # are injected on the next request, so the volatile block stays small
-        # and server-side prefix cache hit rates are preserved.
-        self._last_seen: dict[tuple[str, str], dict[str, int]] = {}
+        # (self_id, umo) -> {"seen": {pool_self_id: last injected seq},
+        #                     "owed": {pool_self_id: {seq dropped for budget}}}
+        # Incremental injection only shows records newer than "seen" plus a
+        # small recent window; "owed" keeps budget-dropped records from being
+        # skipped forever. Ordered so the oldest session can be evicted.
+        self._session_state: OrderedDict[tuple[str, str], dict] = OrderedDict()
         # Sharing topology parsed from config, memoized per signature: without
         # this, `share_groups` is re-parsed for every pool record on every
         # request, and the cost grows with the size of the group config.
@@ -93,7 +107,7 @@ class SharedContextPlugin(Star):
                             default=self._seq[self_id],
                         )
         except Exception as e:
-            logger.error(f"shared_context: failed to load pools: {e}")
+            logger.error("shared_context: failed to load pools: %s", e)
         groups = self._group_members()
         logger.info(
             "shared_context: initialized | cross_bot_share=%s | groups=%d | "
@@ -327,6 +341,24 @@ class SharedContextPlugin(Star):
             return "global"
         return set()
 
+    def _get_session_state(self, key: tuple[str, str]) -> dict | None:
+        """Return the incremental-injection state of a session."""
+        state = self._session_state.get(key)
+        if state is not None:
+            self._session_state.move_to_end(key)
+        return state
+
+    def _touch_session_state(self, key: tuple[str, str], state: dict) -> None:
+        """Store the injection state of a session, evicting the oldest ones.
+
+        Without eviction the table grows with every session the bot ever
+        served, for the whole lifetime of the plugin.
+        """
+        self._session_state[key] = state
+        self._session_state.move_to_end(key)
+        while len(self._session_state) > _SESSION_STATE_LIMIT:
+            self._session_state.popitem(last=False)
+
     async def _persist(self) -> None:
         data = {self_id: list(records) for self_id, records in self._pools.items()}
         await self.put_kv_data(KV_POOLS_KEY, data)
@@ -378,7 +410,7 @@ class SharedContextPlugin(Star):
             return True
         except Exception as e:
             self._persist_pending = True
-            logger.error(f"shared_context: failed to persist pools: {e}")
+            logger.error("shared_context: failed to persist pools: %s", e)
             return False
 
     async def terminate(self) -> None:
@@ -413,11 +445,19 @@ class SharedContextPlugin(Star):
             )
             while len(pool) > max_msgs:
                 pool.popleft()
-        logger.debug(f"shared_context: recorded | {self_id} | {umo} | {text}")
+        logger.debug("shared_context: recorded | %s | %s | %s", self_id, umo, text)
         self._schedule_persist()
 
     def _format_line(self, event: AstrMessageEvent, text: str, is_bot: bool) -> str:
-        who = "bot" if is_bot else (event.get_sender_name() or event.get_sender_id())
+        if is_bot:
+            who = "bot"
+        else:
+            who = event.get_sender_name() or event.get_sender_id()
+            # Nicknames are not unique: two users can share one, and the model
+            # would then conflate them. Opt in to a stable disambiguator.
+            sender_id = event.get_sender_id() if who else ""
+            if sender_id and self._cfg("include_sender_id", False):
+                who = f"{who}#{sender_id}"
         platform = event.get_platform_name() or "?"
         ts = (
             datetime.datetime.now().strftime("%m-%d %H:%M")
@@ -439,6 +479,23 @@ class SharedContextPlugin(Star):
         if len(text) <= max_msg_chars:
             return text
         return text[:max_msg_chars] + "..."
+
+    @staticmethod
+    def _sanitize_context_text(text: str) -> str:
+        """Break block delimiters quoted inside a record.
+
+        A user could otherwise type `</system_reminder>` and close the shared
+        context block early, turning the rest of their message into prompt
+        instructions that appear to come from the system.
+        """
+        if not text:
+            return text
+        # Cheap guard first: the vast majority of records contain neither token.
+        if "system_reminder" in text or "CONTEXT" in text:
+            for marker, safe in _CONTEXT_DELIMITERS.items():
+                if marker in text:
+                    text = text.replace(marker, safe)
+        return text
 
     async def _chain_text(
         self, comps: list, event: AstrMessageEvent, is_bot: bool
@@ -548,7 +605,7 @@ class SharedContextPlugin(Star):
                 return text[:max_msg_chars] + "..."
             return text
         except Exception as e:
-            logger.error(f"shared_context: image caption failed: {e}")
+            logger.error("shared_context: image caption failed: %s", e)
             return ""
 
     def _resolve_provider(
@@ -566,39 +623,53 @@ class SharedContextPlugin(Star):
             )
         return self.context.get_using_provider(umo=event.unified_msg_origin)
 
+    @staticmethod
+    def _read_text_file(path: str, max_chars: int) -> str:
+        """Read at most `max_chars` of a text file (blocking helper)."""
+        with open(path, encoding="utf-8", errors="replace") as f:
+            content = f.read(max_chars + 1)
+        if "\x00" in content:
+            return ""  # binary file
+        if len(content) > max_chars:
+            return content[:max_chars] + "..."
+        return content
+
     async def _read_file_text(self, comp: Comp.File) -> str:
-        """Read a text file's content for the `full` mode."""
+        """Read a text file's content for the `full` mode.
+
+        The read runs in a worker thread so a slow or large file never blocks
+        the event loop.
+        """
         try:
             path = await comp.get_file()
-            if not path or not os.path.exists(path):
+            if not path:
                 return ""
             max_chars = max(1, int(self._cfg("max_file_chars", 2000)))
-            with open(path, encoding="utf-8", errors="replace") as f:
-                content = f.read(max_chars + 1)
-            if "\x00" in content:
-                return ""  # binary file
-            if len(content) > max_chars:
-                return content[:max_chars] + "..."
-            return content
+            return await asyncio.to_thread(self._read_text_file, path, max_chars)
         except Exception as e:
-            logger.debug(f"shared_context: failed to read file: {e}")
+            logger.debug("shared_context: failed to read file: %s", e)
             return ""
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message(self, event: AstrMessageEvent) -> None:
         """Record user messages from all channels."""
         try:
+            # Checked before building the chain: with `file_component_mode` set
+            # to caption/full, building it fires a paid LLM call per image and
+            # command messages are dropped right afterwards anyway.
+            if self._cfg("skip_command", True):
+                raw = event.get_message_str() or ""
+                if raw.lstrip().startswith("/"):
+                    return
             text = await self._chain_text(event.get_messages(), event, False)
             text = text.strip()
             if not text:
-                return
-            if self._cfg("skip_command", True) and text.startswith("/"):
                 return
             if self._cfg("file_component_mode", "ignore") != "full":
                 text = self._truncate(text)
             await self._record(event, self._format_line(event, text, False))
         except Exception as e:
-            logger.error(f"shared_context: failed to record message: {e}")
+            logger.error("shared_context: failed to record message: %s", e)
 
     @filter.after_message_sent()
     async def after_message_sent(self, event: AstrMessageEvent) -> None:
@@ -617,7 +688,7 @@ class SharedContextPlugin(Star):
                 text = self._truncate(text)
             await self._record(event, self._format_line(event, text, True))
         except Exception as e:
-            logger.error(f"shared_context: failed to record bot reply: {e}")
+            logger.error("shared_context: failed to record bot reply: %s", e)
 
     @filter.on_llm_request()
     async def on_llm_request(
@@ -649,18 +720,28 @@ class SharedContextPlugin(Star):
             global_share = allowed == "global"
             if bot_out or global_share:
                 allowed = None
+            if global_share:
+                mode_label = "global"
+            elif bot_out:
+                mode_label = "bot-out"
+            elif allowed is None:
+                mode_label = "share_all"
+            else:
+                mode_label = f"rules({len(allowed)})"
             logger.debug(
-                f"shared_context: session hit | {current_umo} | "
-                f"mode={'global' if global_share else 'bot-out' if bot_out else 'share_all' if allowed is None else 'rules(' + str(len(allowed)) + ')'} | "
-                f"cross_bot={cross}"
+                "shared_context: session hit | %s | mode=%s | cross_bot=%s",
+                current_umo,
+                mode_label,
+                cross,
             )
 
             optimized = bool(self._cfg("enable_cache_optimization", False))
-            max_chars = max(1, int(self._cfg("max_chars", 3000)))
+            max_chars = max(1, int(self._cfg("max_chars", 2000)))
+            # `max_chars` bounds the whole injected block, so the fixed header
+            # and footer come out of it, as does one separator per line.
+            budget = max(1, max_chars - len(CONTEXT_HEADER) - len(CONTEXT_FOOTER))
             if optimized:
-                budget = min(max_chars, self._adaptive_budget(req))
-            else:
-                budget = max_chars
+                budget = min(budget, self._adaptive_budget(req))
             window_minutes = int(self._cfg("time_window_minutes", 0))
             cutoff_ts = (
                 int(time.time()) - window_minutes * 60 if window_minutes > 0 else None
@@ -669,10 +750,11 @@ class SharedContextPlugin(Star):
             incremental = optimized and bool(self._cfg("incremental_injection", True))
             keep_recent = max(0, int(self._cfg("keep_recent", 3)))
             key = (self_id, current_umo)
-            last_seen = self._last_seen.get(key)
+            state = self._get_session_state(key)
+            last_seen = state["seen"] if state else None
+            owed = state["owed"] if state else {}
 
             items: list[tuple[str, int, int, str]] = []  # (sid, ts, seq, line)
-            pool_max: dict[str, int] = {}
             for sid, pool in list(self._pools.items()):
                 # Cross-bot sharing is opt-in only: `out_of_group_mode=global`
                 # must never bypass `cross_bot_share`.
@@ -685,7 +767,6 @@ class SharedContextPlugin(Star):
                     continue
                 seen_sid = last_seen.get(sid, 0) if last_seen else 0
                 max_seq = max((int(r.get("seq", 0)) for r in pool), default=0)
-                pool_max[sid] = max_seq
                 for record in pool:
                     umo = record.get("umo", "")
                     if (sid, umo) == (self_id, current_umo):
@@ -702,19 +783,20 @@ class SharedContextPlugin(Star):
                     seq = int(record.get("seq", 0))
                     if cutoff_ts is not None and int(record.get("ts", 0)) < cutoff_ts:
                         continue
-                    line = record.get("text", "")
+                    line = self._sanitize_context_text(record.get("text", ""))
                     if not line or len(line) > budget:
                         continue
                     if incremental and last_seen is not None:
                         is_new = seq > seen_sid
                         is_recent = max_seq - keep_recent < seq
-                        if not is_new and not is_recent:
+                        is_owed = seq in owed.get(sid, ())
+                        if not (is_new or is_recent or is_owed):
                             continue
                     items.append((sid, int(record.get("ts", 0)), seq, line))
             if not items:
                 logger.debug(
-                    f"shared_context: pools empty or no match, skip injection | "
-                    f"{current_umo}"
+                    "shared_context: pools empty or no match, skip injection | %s",
+                    current_umo,
                 )
                 return
 
@@ -722,35 +804,44 @@ class SharedContextPlugin(Star):
             lines: list[str] = []
             used = 0
             injected_seq: dict[str, int] = {}
+            dropped: dict[str, set[int]] = {}
             for sid, _ts, seq, line in items:
-                if len(line) > budget - used:
+                cost = len(line) + 1  # "\n".join separator
+                if cost > budget - used:
+                    dropped.setdefault(sid, set()).add(seq)
                     continue
                 lines.append(line)
-                used += len(line)
+                used += cost
                 if seq > injected_seq.get(sid, 0):
                     injected_seq[sid] = seq
             if not lines:
                 logger.debug(
-                    f"shared_context: nothing fits the budget, skip injection | "
-                    f"{current_umo}"
+                    "shared_context: nothing fits the budget, skip injection | %s",
+                    current_umo,
                 )
                 return
             if incremental:
-                self._last_seen[key] = injected_seq
-                if len(lines) < len(items):
+                # Records that did not fit are kept as owed and retried on the
+                # next request instead of being skipped forever.
+                self._touch_session_state(key, {"seen": injected_seq, "owed": dropped})
+                if dropped:
                     logger.debug(
-                        f"shared_context: budget cut | {len(items) - len(lines)} "
-                        f"lines pending for next request"
+                        "shared_context: budget cut | %d lines deferred | %s",
+                        sum(len(v) for v in dropped.values()),
+                        current_umo,
                     )
 
             block = CONTEXT_HEADER + "\n".join(reversed(lines)) + CONTEXT_FOOTER
             req.extra_user_content_parts.append(TextPart(text=block).mark_as_temp())
             logger.debug(
-                f"shared_context: injected {len(lines)} lines ({used}/{budget} chars) "
-                f"for session {current_umo}"
+                "shared_context: injected %d lines (%d/%d chars) for session %s",
+                len(lines),
+                used,
+                budget,
+                current_umo,
             )
         except Exception as e:
-            logger.error(f"shared_context: failed to inject context: {e}")
+            logger.error("shared_context: failed to inject context: %s", e)
 
     def _adaptive_budget(self, req: ProviderRequest) -> int:
         """Cap the injected block by the size of the cacheable context.
