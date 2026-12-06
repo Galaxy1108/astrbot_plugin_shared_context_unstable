@@ -139,6 +139,24 @@
         "condition": {
           "enable_cache_optimization": true
         }
+      },
+      "inject_only_on_change": {
+        "description": "静默期不注入",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "enable_cache_optimization": true
+        },
+        "hint": "开启后，若其他会话自上次请求以来没有任何新消息，本轮就不注入共享块。这是最省成本的一项：其他会话安静时成本直接归零。关闭则每轮都会重复注入最近 keep_recent 条。"
+      },
+      "refresh_every": {
+        "description": "每隔多少轮做一次全量刷新",
+        "type": "int",
+        "default": 20,
+        "condition": {
+          "enable_cache_optimization": true
+        },
+        "hint": "增量注入只会推进已读位置，老消息滑出窗口后就不会再出现，长会话会逐渐失忆。设为 N 表示每 N 次请求强制全量注入一次，把记忆补回来。0 表示关闭。"
       }
     }
   },
@@ -160,10 +178,16 @@
     "default": 50
   },
   "max_chars": {
-    "description": "每轮 LLM 请求注入的字符数上限（含固定头尾）",
+    "description": "注入内容的字符数硬上限（兜底）",
     "type": "int",
     "default": 2000,
-    "hint": "该上限覆盖整个注入块，包含固定的说明头尾（约 360 字符），因此实际可用的记录字符数约少 400。"
+    "hint": "与 max_tokens 同时生效，谁先达到谁生效。一般由 max_tokens 主导，此项用于防止超长消息把注入块撑爆。该上限覆盖整个块，包含固定说明头尾约 360 字符。"
+  },
+  "max_tokens": {
+    "description": "每轮注入内容的 token 预算",
+    "type": "int",
+    "default": 800,
+    "hint": "主要的注入量限制。按中英文分别估算：中文字符约 1 token/字，英文约 0.27 token/字符，因此同样预算下中英文的实际字数不同。调大 → 模型知道更多其他会话的内容，但每轮成本上升；调小 → 更省钱。"
   },
   "max_message_chars": {
     "description": "单条消息记录时的截断长度",

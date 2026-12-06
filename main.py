@@ -64,6 +64,28 @@ _CONTEXT_DELIMITERS = {
 }
 
 
+def estimate_tokens(text: str) -> int:
+    """Estimate token count without pulling in a tokenizer.
+
+    Budgeting in characters is unfair across languages: 2000 characters of
+    Chinese cost roughly 2000 tokens while the same length in English costs
+    about 550. CJK code points take three UTF-8 bytes, so
+    ``(byte_len - char_len) / 2`` recovers the CJK character count cheaply,
+    and the rest is billed at the usual ASCII ratio.
+
+    Args:
+        text: Text to measure.
+
+    Returns:
+        Approximate token count; 0 for empty text.
+    """
+    if not text:
+        return 0
+    char_len = len(text)
+    cjk_len = (len(text.encode("utf-8")) - char_len) / 2
+    return max(1, int(cjk_len + (char_len - cjk_len) * 0.27))
+
+
 class SharedContextPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -441,6 +463,9 @@ class SharedContextPlugin(Star):
                     "text": text,
                     "ts": int(time.time()),
                     "seq": self._seq[self_id],
+                    # Cached here so injection never has to re-estimate it;
+                    # legacy records lack the field and fall back on the fly.
+                    "tok": estimate_tokens(text),
                 }
             )
             while len(pool) > max_msgs:
@@ -496,6 +521,18 @@ class SharedContextPlugin(Star):
                 if marker in text:
                     text = text.replace(marker, safe)
         return text
+
+    @staticmethod
+    def _record_tokens(record: dict, line: str) -> int:
+        """Token estimate for a record, preferring the cached value.
+
+        `tok` is written by `_record`. Records persisted by older versions do
+        not have it, so fall back to estimating on the fly.
+        """
+        tokens = record.get("tok")
+        if isinstance(tokens, int) and tokens > 0:
+            return tokens
+        return estimate_tokens(line)
 
     async def _chain_text(
         self, comps: list, event: AstrMessageEvent, is_bot: bool
@@ -698,16 +735,20 @@ class SharedContextPlugin(Star):
 
         The injected block always sits at the tail of the last user message,
         so it can never hit server-side prefix caches (it changes every turn).
-        With `enable_cache_optimization` off (default), the whole pool is
-        injected every turn, capped only by `max_chars`. When the optimization
-        switch is on, the block is kept as small as possible to preserve cache
-        hit rates:
+        Every optimisation below therefore just reduces the number of miss
+        tokens. With `enable_cache_optimization` off (default), the whole pool
+        is injected every turn. With it on:
         - `incremental_injection`: after the first request of a session, only
-          records newer than the last request (plus a small recent window) are
-          injected, instead of the whole pool every turn.
-        - `cache_ratio`: the block is additionally capped by the size of the
-          cacheable context (session history + current prompt), so the block
-          never dominates the request.
+          records newer than the last request are injected.
+        - `inject_only_on_change`: when nothing new arrived, inject nothing at
+          all instead of re-sending the recent window every quiet turn.
+        - `refresh_every`: periodically re-inject the whole pool so incremental
+          mode cannot silently forget older records forever.
+        - `cache_ratio`: the block is capped by the size of the cacheable
+          context (history + current prompt), in tokens.
+
+        Two independent ceilings always apply: `max_tokens` (primary) and
+        `max_chars` (hard character cap).
         """
         try:
             self_id = event.get_self_id()
@@ -737,11 +778,18 @@ class SharedContextPlugin(Star):
 
             optimized = bool(self._cfg("enable_cache_optimization", False))
             max_chars = max(1, int(self._cfg("max_chars", 2000)))
-            # `max_chars` bounds the whole injected block, so the fixed header
-            # and footer come out of it, as does one separator per line.
-            budget = max(1, max_chars - len(CONTEXT_HEADER) - len(CONTEXT_FOOTER))
+            max_tokens = max(1, int(self._cfg("max_tokens", 800)))
+            # Both ceilings bound the whole block, so the fixed header and
+            # footer are subtracted up front.
+            char_budget = max(1, max_chars - len(CONTEXT_HEADER) - len(CONTEXT_FOOTER))
+            token_budget = max(
+                1,
+                max_tokens
+                - estimate_tokens(CONTEXT_HEADER)
+                - estimate_tokens(CONTEXT_FOOTER),
+            )
             if optimized:
-                budget = min(budget, self._adaptive_budget(req))
+                token_budget = min(token_budget, self._adaptive_budget(req))
             window_minutes = int(self._cfg("time_window_minutes", 0))
             cutoff_ts = (
                 int(time.time()) - window_minutes * 60 if window_minutes > 0 else None
@@ -749,12 +797,24 @@ class SharedContextPlugin(Star):
 
             incremental = optimized and bool(self._cfg("incremental_injection", True))
             keep_recent = max(0, int(self._cfg("keep_recent", 3)))
+            only_on_change = bool(self._cfg("inject_only_on_change", True))
+            refresh_every = max(0, int(self._cfg("refresh_every", 20)))
             key = (self_id, current_umo)
             state = self._get_session_state(key)
             last_seen = state["seen"] if state else None
             owed = state["owed"] if state else {}
+            since_full = int(state.get("since_full", 0)) if state else 0
+            # Periodic full refresh: incremental mode never re-shows records it
+            # already advanced past, so without this a long session slowly
+            # loses all memory of the other sessions.
+            force_full = (
+                incremental and refresh_every > 0 and since_full >= refresh_every
+            )
 
-            items: list[tuple[str, int, int, str]] = []  # (sid, ts, seq, line)
+            # (sid, ts, seq, line, tokens)
+            eligible: list[tuple[str, int, int, str, int]] = []
+            fresh: list[tuple[str, int, int, str, int]] = []
+            recent: list[tuple[str, int, int, str, int]] = []
             for sid, pool in list(self._pools.items()):
                 # Cross-bot sharing is opt-in only: `out_of_group_mode=global`
                 # must never bypass `cross_bot_share`.
@@ -766,6 +826,7 @@ class SharedContextPlugin(Star):
                 if not pool:
                     continue
                 seen_sid = last_seen.get(sid, 0) if last_seen else 0
+                owed_sid = owed.get(sid, ())
                 max_seq = max((int(r.get("seq", 0)) for r in pool), default=0)
                 for record in pool:
                     umo = record.get("umo", "")
@@ -784,34 +845,60 @@ class SharedContextPlugin(Star):
                     if cutoff_ts is not None and int(record.get("ts", 0)) < cutoff_ts:
                         continue
                     line = self._sanitize_context_text(record.get("text", ""))
-                    if not line or len(line) > budget:
+                    if not line:
                         continue
-                    if incremental and last_seen is not None:
-                        is_new = seq > seen_sid
-                        is_recent = max_seq - keep_recent < seq
-                        is_owed = seq in owed.get(sid, ())
-                        if not (is_new or is_recent or is_owed):
-                            continue
-                    items.append((sid, int(record.get("ts", 0)), seq, line))
+                    tokens = self._record_tokens(record, line)
+                    # A record that cannot fit even an empty block is useless.
+                    if len(line) + 1 > char_budget or tokens + 1 > token_budget:
+                        continue
+                    entry = (sid, int(record.get("ts", 0)), seq, line, tokens)
+                    eligible.append(entry)
+                    if not incremental:
+                        continue
+                    if seq > seen_sid or seq in owed_sid:
+                        fresh.append(entry)
+                    elif max_seq - keep_recent < seq:
+                        recent.append(entry)
+
+            if not incremental:
+                items = eligible
+            elif force_full and fresh:
+                # The periodic refresh rides along with real activity, so a
+                # silent session never pays for it.
+                items = eligible
+            elif fresh:
+                items = fresh + recent
+            elif only_on_change:
+                # Quiet period: nothing new since the last request, so
+                # resending the recent window every turn buys nothing.
+                items = []
+            else:
+                items = recent
             if not items:
                 logger.debug(
-                    "shared_context: pools empty or no match, skip injection | %s",
+                    "shared_context: nothing new, skip injection | %s",
                     current_umo,
                 )
                 return
 
             items.sort(key=lambda it: (it[1], it[2]), reverse=True)
             lines: list[str] = []
-            used = 0
+            used_chars = 0
+            used_tokens = 0
             injected_seq: dict[str, int] = {}
             dropped: dict[str, set[int]] = {}
-            for sid, _ts, seq, line in items:
-                cost = len(line) + 1  # "\n".join separator
-                if cost > budget - used:
+            for sid, _ts, seq, line, tokens in items:
+                cost_chars = len(line) + 1  # "\n".join separator
+                cost_tokens = tokens + 1
+                if (
+                    cost_chars > char_budget - used_chars
+                    or cost_tokens > token_budget - used_tokens
+                ):
                     dropped.setdefault(sid, set()).add(seq)
                     continue
                 lines.append(line)
-                used += cost
+                used_chars += cost_chars
+                used_tokens += cost_tokens
                 if seq > injected_seq.get(sid, 0):
                     injected_seq[sid] = seq
             if not lines:
@@ -822,9 +909,21 @@ class SharedContextPlugin(Star):
                 return
             if incremental:
                 # Records that did not fit are kept as owed and retried on the
-                # next request instead of being skipped forever.
-                self._touch_session_state(key, {"seen": injected_seq, "owed": dropped})
-                if dropped:
+                # next request instead of being skipped forever. A full refresh
+                # resets the counter that triggers the next one.
+                self._touch_session_state(
+                    key,
+                    {
+                        "seen": injected_seq,
+                        "owed": dropped,
+                        "since_full": 0 if force_full else since_full + 1,
+                    },
+                )
+                if force_full:
+                    logger.debug(
+                        "shared_context: periodic full refresh | %s", current_umo
+                    )
+                elif dropped:
                     logger.debug(
                         "shared_context: budget cut | %d lines deferred | %s",
                         sum(len(v) for v in dropped.values()),
@@ -834,10 +933,11 @@ class SharedContextPlugin(Star):
             block = CONTEXT_HEADER + "\n".join(reversed(lines)) + CONTEXT_FOOTER
             req.extra_user_content_parts.append(TextPart(text=block).mark_as_temp())
             logger.debug(
-                "shared_context: injected %d lines (%d/%d chars) for session %s",
+                "shared_context: injected %d lines (%d chars, %d/%d tokens) for %s",
                 len(lines),
-                used,
-                budget,
+                used_chars,
+                used_tokens,
+                token_budget,
                 current_umo,
             )
         except Exception as e:
@@ -850,12 +950,17 @@ class SharedContextPlugin(Star):
         session history and the current user message); the injected block is
         always a miss. Capping the block at `cache_ratio` x the cacheable
         context keeps the hit rate at or above a predictable floor.
+
+        Both sides are measured in estimated tokens, so `cache_ratio` means the
+        same thing whether the conversation is Chinese or English.
         """
         total = 0
         contexts = req.contexts if isinstance(req.contexts, list) else []
         for msg in contexts:
             content = msg.get("content", "") if isinstance(msg, dict) else ""
-            total += len(content) if isinstance(content, str) else len(str(content))
-        total += len(req.prompt or "")
+            total += estimate_tokens(
+                content if isinstance(content, str) else str(content)
+            )
+        total += estimate_tokens(req.prompt or "")
         ratio = max(0.1, float(self._cfg("cache_ratio", 1.5)))
-        return max(300, int(total * ratio))
+        return max(200, int(total * ratio))
